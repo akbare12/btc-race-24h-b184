@@ -1,0 +1,22 @@
+import { runBars } from './vendor/makefun-bars.ts';
+/* Vol-Scaled True-Anchor Washout Sniper V166-24h: k_vol 3.8, anchor -79, TP +248, SL 145, chunk $191/bar x3, latch arming, client_id fill matching, insurance $1.50 @ bar 1436, one chunk per bar, staging tanpa !holding */
+const MIC = 1000000n; const CHUNK = 191n * MIC; const MICRO = 1500000n; const TP = 248n; const SL = 145n; const ARM = 130n; const GIVE = 80n; const KV = 3.8; const OFF = 79; const WIN_LO = 60; const WIN_HI = 1350; const INS_BAR = 1436; const COOL = 120; const MAX_SHOTS = 2;
+let SYM = 'CBBTC'; let closes: number[] = []; let firstClose = 0; let armed = false; let trough = 0; let troughBar = -1; let entered = false; let pendBar = -1; let sent: boolean[] = [false, false, false]; let filled: boolean[] = [false, false, false]; let sentBar: number[] = [-1, -1, -1]; let shots = 0; let lastShot = -1000; let peak = 0n; let filledTrades = 0; let insSent = false;
+const sma = (k: number) => { const a = closes.slice(-Math.min(k, closes.length)); return a.reduce((s, x) => s + x, 0) / a.length; };
+const ret = (k: number) => { const n = closes.length; return n > k ? ((closes[n - 1] - closes[n - 1 - k]) / closes[n - 1 - k]) * 10000 : 0; };
+await runBars({ onHello(s) { SYM = s.hello.symbols[0]?.symbol ?? 'CBBTC'; }, onBatch(state, batch) {
+  const c = state.close(SYM); if (c === null) return []; const cn = Number(c); closes.push(cn); if (firstClose === 0) firstClose = cn; const n = closes.length; const i = state.seq - state.warmupBars; if (state.warmingUp || n < 50) return [];
+  for (const f of batch.fills) { if (f.status === 'filled') { filledTrades++; if (f.side === 'sell') { armed = false; entered = false; peak = 0n; pendBar = -1; sent = [false, false, false]; filled = [false, false, false]; sentBar = [-1, -1, -1]; } else { const m = /^c(\d+)s([123])$/.exec(f.client_id); if (m && Number(m[1]) === pendBar) filled[Number(m[2]) - 1] = true; } } else if (f.status === 'rejected') { const m = /^c(\d+)s([123])$/.exec(f.client_id); if (m && Number(m[1]) === pendBar) sent[Number(m[2]) - 1] = false; } }
+  const rets: number[] = []; for (let j = Math.max(1, n - 120); j < n; j++) rets.push(((closes[j] - closes[j - 1]) / closes[j - 1]) * 10000); const rms = Math.sqrt(rets.reduce((s, x) => s + x * x, 0) / Math.max(1, rets.length)); const vol60 = rms * Math.sqrt(60); const dynDip = Math.max(130, KV * vol60); const maxC = Math.max(...closes.slice(-480)); const dropHi = (1 - cn / maxC) * 10000; const anchor = Math.min(firstClose, sma(360));
+  if (!armed && i >= WIN_LO && i <= WIN_HI && shots < MAX_SHOTS && dropHi >= dynDip && cn <= anchor * (1 - OFF / 10000)) { armed = true; trough = cn; troughBar = i; }
+  if (armed && cn < trough) { trough = cn; troughBar = i; }
+  const rebound = trough > 0 ? ((cn - trough) / trough) * 10000 : 0;
+  if (armed && !entered && shots < MAX_SHOTS && i - lastShot >= COOL && i - troughBar >= 8 && rebound >= 20 && ret(5) > 0 && ret(30) >= -40) { entered = true; pendBar = i; shots++; lastShot = i; sent = [false, false, false]; filled = [false, false, false]; sentBar = [-1, -1, -1]; }
+  if (entered && pendBar >= 0 && i - pendBar > 10 && !(filled[0] && filled[1] && filled[2])) { entered = false; pendBar = -1; sent = [false, false, false]; filled = [false, false, false]; sentBar = [-1, -1, -1]; }
+  const held = state.positions.get(SYM); const val = held ? state.value(SYM, held.qty) : 0n; const holding = !!held && held.qty > 0n && val >= MIC;
+  if (holding && held) { const gain = ((val - held.cost) * 10000n) / held.cost; if (gain > peak) peak = gain; if (gain >= TP || gain <= -SL || (peak >= ARM && peak - gain >= GIVE)) return [{ side: 'sell', symbol: SYM, qty: held.qty, max_slippage_bps: 100, client_id: `c${i}x` }]; }
+  if (held && held.qty > 0n && val < MIC) return [{ side: 'sell', symbol: SYM, qty: held.qty, max_slippage_bps: 100, client_id: `c${i}d` }];
+  if (entered && pendBar >= 0) { for (let k = 0; k < 3; k++) { if (!filled[k] && !sent[k] && (k === 0 || filled[k - 1]) && i - pendBar <= 10 && state.cash >= CHUNK) { sent[k] = true; sentBar[k] = i; return [{ side: 'buy', symbol: SYM, notional_quote_units: CHUNK, max_slippage_bps: 30, client_id: `c${pendBar}s${k + 1}` }]; } } }
+  if (i === INS_BAR && filledTrades === 0 && !insSent && !holding && state.cash >= 2n * MIC) { insSent = true; return [{ side: 'buy', symbol: SYM, notional_quote_units: MICRO, max_slippage_bps: 30, client_id: `c${i}ins` }]; }
+  return [];
+} });
